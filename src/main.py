@@ -29,8 +29,6 @@ if sys.platform == "win32":
     def _msw_messagebox(title: str, content: str):
         ctypes.windll.user32.MessageBoxW(0, content, title, 0 | 0x10)
 
-        from PySide6 import __version__
-
     def _get_messages(lang_tag):
         match lang_tag:
             case "zh_CN" | "zh_SG":
@@ -76,6 +74,18 @@ if sys.platform == "win32":
         _msw_messagebox(title, content)
 
         sys.exit(1)
+
+# --------- 打包产物自检 ---------
+
+# 发布流水线用随包的启动器带 --self-check 跑一遍，验证产物本身能用（见 util/misc/self_check.py）。
+# 必须排在日志配置之前：要先切到 Qt 测试模式，日志与配置才不会写进用户的真实目录。
+# 不带该参数时连模块都不导入，不进启动路径
+SELF_CHECK_MODE = "--self-check" in sys.argv
+
+if SELF_CHECK_MODE:
+    from util.misc import self_check
+
+    self_check.prepare()
 
 from PySide6.QtCore import QStandardPaths
 
@@ -193,7 +203,10 @@ def _on_normal_exit():
 
     _shutting_down = True
 
-    write_crash_log("进程正常退出")
+    # 走到这里说明解释器自行退出了，没有经过 shutdown_process()（例如启动阶段
+    # init_single_instance() 里的 sys.exit(0)）。两条路径分开记，便于区分
+    # "关掉主窗口后正常结束"与"根本没跑起来"
+    write_crash_log("进程正常退出（解释器退出）")
 
 # 正常退出会留下这条记录。崩溃日志末尾若没有它，说明进程是被强行终止的，
 # 据此可以区分"硬崩溃"与"意外走到了正常退出流程"
@@ -213,25 +226,54 @@ def shutdown_process(exit_code: int = 0):
     shiboken 的 invalidate() 拦不住这一步（实测 isValid 仍为 True），
     唯一可靠的办法是不给解释器清理的机会 —— 落盘工作在调用本函数之前均已完成，
     剩下的线程交给操作系统随进程一起回收。
+
+    注意 Windows 上"交给操作系统回收"必须用 TerminateProcess 而不能用 os._exit()，
+    原因见函数末尾的注释。
     """
     global _shutting_down
 
-    # 本函数走 os._exit()，atexit 不会执行，因此在这里置位
+    # 本函数直接终止进程（Windows 走 TerminateProcess），atexit 不会执行，因此在这里置位
     _shutting_down = True
 
-    write_crash_log("进程正常退出")
+    # 带上退出码：app.exec() 的返回值是判断"事件循环为什么结束"的第一手线索，
+    # 非 0 说明有人显式 QCoreApplication::exit(code)，0 多为窗口关闭或 quit()
+    write_crash_log(f"进程正常退出，退出码 {exit_code}")
 
     try:
         logging.shutdown()
 
-    except Exception:
+    except Exception:    # noqa: S110  日志系统本身正在关闭，无处可记录
         pass
 
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
 
-        except Exception:
+        except Exception:    # noqa: S110  紧接着就是进程结束，刷不出去也无从补救
+            pass
+
+    # Windows 上最后这一步不能用 os._exit()。它是 CRT 的 _exit()，底层是 ExitProcess()，
+    # 而 ExitProcess() 会逐个 DLL 执行 DLL_PROCESS_DETACH 和 TLS 析构 —— 上面那些
+    # 停不下来的线程此刻全都还活着（阻塞在注册表通知上的主题监听、卡在超时前的
+    # 网络请求里的 worker），Qt 的静态数据先被拆掉、线程后到，于是退出阶段先冒出一片
+    # "QThreadStorage: entry N destroyed before end of thread"，紧接着就是
+    # 0xC0000005 访问违例 —— 一次本该干净的退出，在崩溃日志里留下了一份崩溃现场。
+    #
+    # TerminateProcess() 不做任何清理，直接终止进程（连同所有线程）：
+    # 这才是"不给解释器清理的机会"在 Windows 上真正对应的动作。
+    # 需要落盘的内容在上面都已经写完并 flush
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+
+            kernel32.TerminateProcess(kernel32.GetCurrentProcess(), exit_code)
+
+        except Exception:    # noqa: S110  日志系统已经关闭，失败时静默退回末尾的 os._exit()
             pass
 
     os._exit(exit_code)
@@ -306,10 +348,13 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QFont
 
-from qfluentwidgets import FluentTranslator
+from qfluentwidgets import FluentTranslator, setFontFamilies
 
 from util.common.config import config
-import res.resources_rc
+
+# 副作用导入：执行时把 :/bili23/... 注册进 Qt 资源系统，
+# 图标、样式表与翻译文件均由此加载，没有任何符号需要被引用
+import res.resources_rc     # noqa: F401
 
 INSTANCE_LOCK_NAME = "instance.lock"
 INSTANCE_LOCK_TIMEOUT_MS = 10_000
@@ -343,7 +388,10 @@ class Application(QApplication):
         self.aboutToQuit.connect(self.cleanup_instance_state)
         self.network_ready.connect(self.init_auth_info)
 
-        self.init_single_instance()
+        # 自检不参与单实例：本机已开着一个实例时，它会被当成第二个实例，
+        # 唤醒那个实例后就直接退出了，什么也没检查
+        if not SELF_CHECK_MODE:
+            self.init_single_instance()
 
         if sys.platform == "win32":
             self.app_mutex_handle = self._msw_create_mutex(APP_MUTEX_NAME)
@@ -470,6 +518,17 @@ class Application(QApplication):
     def setup_app(self):
         self.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
 
+        # 托盘程序必须关掉它。主窗口被 hide() 进托盘后，Qt 便认为已经没有可见的顶层窗口，
+        # 此时任何一个"无父窗口的顶层窗口"被关闭，都会让 QGuiApplicationPrivate::
+        # lastWindowClosed() 判定成立，直接结束事件循环 —— 外部表现就是程序在后台自己退出，
+        # 而且走的是正常退出流程，日志里只留下"进程正常退出"。
+        #
+        # 带 parent 的对话框因为带上了 transient parent，本就不参与该判定（项目里的对话框
+        # 全是这种），但只要哪个基类把 parent 写错成 None，这条路就会被重新打开
+        # （曾经如此：gui/component/dialog.py 的 TopNavigationDialogBase）。
+        # 退出统一由 MainWindow.closeEvent 显式声明，不再交给 Qt 代劳
+        self.setQuitOnLastWindowClosed(False)
+
         # Qt 默认从 argv[0] 推导应用名与 X11 的 WM_CLASS。打包后入口是 _pystand_static.int，
         # 桌面环境据此无法把窗口与 bili23-downloader.desktop 关联，任务栏里的图标和名称都不对。
         # desktop_file_name 同时决定 Wayland 下的 app_id。
@@ -488,6 +547,16 @@ class Application(QApplication):
 
         self.setFont(self.default_font)
 
+        # qfluentwidgets 的默认字体族是 ['Segoe UI', 'Microsoft YaHei', 'PingFang SC']，
+        # qss 里的 --FontFamilies 与 getFont() 都取自它。macOS 上前两个都不存在，
+        # CoreText 查不到 "Segoe UI" 时会现场构建整张字体别名表（实测约 200 ms，
+        # Qt 还会为此打一条 "Populating font family aliases took ..." 警告）。
+        # 实际渲染本来就回退到了 PingFang SC，这里直接只留它，外观不变，只省掉这次查找。
+        #
+        # 必须早于 MainWindow 构造：样式表在控件创建时就已按当时的字体族展开
+        if sys.platform == "darwin":
+            setFontFamilies(["PingFang SC"])
+
         # 加载翻译文件
         locale: QLocale = config.get(config.language).value
 
@@ -497,6 +566,24 @@ class Application(QApplication):
 
         self.installTranslator(self.fluent_translator)
         self.installTranslator(self.bili23_translator)
+
+        # 事件循环结束前的最后两条线索。走到 lastWindowClosed 说明有顶层窗口被关闭，
+        # 而在这一刻，触发关闭的那一帧还留在栈上 —— 把全部线程的栈 dump 出来，
+        # 就能直接看到是谁关的，不必再从"进程正常退出"这行标记往回倒推。
+        # 与 qt_message_handler 记录线程安全警告是同一个思路。
+        #
+        # 关闭 setQuitOnLastWindowClosed 不影响本信号的发出，只是不再由它自动退出
+        self.lastWindowClosed.connect(self.on_last_window_closed)
+        self.aboutToQuit.connect(self.on_about_to_quit)
+
+    def on_last_window_closed(self):
+        write_crash_log("最后一个窗口已关闭", dump_traceback = True)
+
+    def on_about_to_quit(self):
+        # 这里在 QCoreApplication::exec() 返回之前触发，栈上只有 _main 一帧，
+        # dump 没有诊断价值，只留一条标记：它之后若没有"进程正常退出"，
+        # 说明进程死在事件循环收尾与 shutdown_process() 之间
+        write_crash_log("事件循环即将退出")
 
     def bootstrap_startup_tasks(self):
         # 网络栈预热与登录态初始化都放到首屏之后，避免阻塞窗口展示
@@ -523,14 +610,20 @@ class Application(QApplication):
             logger.exception("启动 MCP 服务器失败")
 
     def warmup_network_stack(self):
-        # 导入 httpx 需要连带加载 httpcore 等一系列模块（约 0.3 秒），首次构建 SSL 上下文
+        # 导入 httpx、httpcore 等一系列模块（约 0.3 秒），首次构建 SSL 上下文
         # 需要加载完整的 CA 证书列表（约 0.5 秒）。两者都放到后台线程完成，避免在 GUI 线程
         # 上付出这笔开销。
+        #
+        # httpcore 要单独导入：httpx 0.28 起只在 HTTPTransport.__init__ 里才 import httpcore，
+        # 光导入 httpx 并不会把它带进来。在这里先加载好，后面全局 client 与检查更新就不会
+        # 在各自线程上同时首次导入它（并发首次导入曾撞上导入锁的死锁检测，
+        # 见 request.ensure_tunnel_connection_patched）
         from threading import Thread
 
         def warmup():
             try:
                 import httpx  # noqa: F401
+                import httpcore  # noqa: F401
 
                 from util.network.request import get_ssl_context
 
@@ -564,6 +657,44 @@ class Application(QApplication):
 
         return mutex
 
+def flush_clipboard():
+    """
+    把本程序放到系统剪贴板上的数据实体化，使其在进程结束后仍可粘贴（#563）
+
+    Qt 在 Windows 上经 OleSetClipboard 放置剪贴板数据，用的是延迟渲染：系统剪贴板里
+    只登记了"有哪些格式"，真正的数据留在本进程的 QMimeData 里，等别的程序粘贴时
+    才现取。正常情况下 Qt 在 QGuiApplication 析构（连带 QWindowsClipboard 与
+    OleUninitialize）时会调 OleFlushClipboard 把数据交给系统；而 shutdown_process()
+    为了避开 QThread 的析构崩溃直接 TerminateProcess，这一步被整个跳过 ——
+    "复制后从没在别处粘贴过就关掉程序"，剪贴板就成了空的。
+
+    必须在 app.exec() 返回之后、shutdown_process() 之前调用：此时仍在初始化 OLE 的
+    主线程上，QApplication 尚未析构，QMimeData 还取得到数据，日志系统也还没关闭。
+    事件循环已经结束，flush 引起的剪贴板变更不会再触发 clipboard.changed，
+    不会误启动剪贴板监控的自动解析。
+
+    Linux X11（交给剪贴板管理器的 SAVE_TARGETS）与 macOS（兑现延迟提供的数据）上
+    同样的收尾也在析构里，理论上同样会被跳过，但 Qt 没有公开接口可以单独触发，
+    且无验证环境，这里只处理 Windows。
+    """
+    if sys.platform != "win32":
+        return
+
+    try:
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.OleFlushClipboard.restype = ctypes.c_long
+
+        # 剪贴板被别的进程占用时立即返回 CLIPBRD_E_CANT_OPEN 而不是等待，不会拖住退出；
+        # 剪贴板上的数据不是本进程放的时调用同样无害
+        hr = ole32.OleFlushClipboard()
+
+    except (OSError, AttributeError):
+        logger.warning("刷新剪贴板失败：无法调用 OleFlushClipboard", exc_info = True)
+        return
+
+    if hr != 0:
+        logger.warning("刷新剪贴板失败，HRESULT = 0x%08X", hr & 0xFFFFFFFF)
+
 def _main():
     scaling_value = config.get(config.display_scaling).value
 
@@ -592,16 +723,21 @@ def _main():
     # Qt 需要在 QApplication 构造时读取平台参数。仅对特殊的 Windows 7
     # 兼容版自动添加参数，同时尊重用户显式传入的 -platform 选项。
     #
-    # --ensure-running 是本程序自己的开关（见 Application.ensure_running_mode），
+    # --ensure-running（见 Application.ensure_running_mode）与 --self-check 是本程序自己的开关，
     # 不传给 Qt，避免它对未知参数发出警告
-    app_args = [arg for arg in sys.argv if arg != ENSURE_RUNNING_FLAG]
+    app_args = [arg for arg in sys.argv if arg not in (ENSURE_RUNNING_FLAG, "--self-check")]
 
     if qt_win7_compatible and not any(arg == "-platform" or arg.startswith("-platform=") for arg in app_args):
         app_args.extend(["-platform", "windows:nodirectwrite"])
 
     app = Application(app_args)
     app.setup_app()
-    
+
+    # 三个平台的启动器都是 import main 后调用 _main()，不以 __main__ 运行本文件，
+    # 自检的入口只能放在这里。run() 不会返回，结果出来后经 shutdown_process 结束进程
+    if SELF_CHECK_MODE:
+        self_check.run(app, terminate = shutdown_process)
+
     from gui.interface.main_window import MainWindow
 
     app.window = MainWindow()
@@ -610,6 +746,8 @@ def _main():
     QTimer.singleShot(0, app.bootstrap_startup_tasks)
 
     exit_code = app.exec()
+
+    flush_clipboard()
 
     # 事件循环退出时 aboutToQuit 已经触发，实例锁与数据库写入均已收尾，
     # 此处不再让解释器去清理那些可能仍在运行的线程对象

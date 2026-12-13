@@ -5,23 +5,23 @@ from PySide6.QtGui import QColor
 from qfluentwidgets import (
     PushButton, FluentIcon, PushSettingCard, qconfig, ColorDialog, PrimaryPushButton, setCustomStyleSheet,
     MessageBox, ExpandGroupSettingCard as _ExpandGroupSettingCard, HyperlinkLabel, DropDownPushButton,
-    RoundMenu, Action
+    RoundMenu, Action, SwitchButton, IndicatorPosition, ComboBox, LineEdit
 )
 from qfluentwidgets.components.settings.expand_setting_card import GroupWidget as _GroupWidget
 
 from .widget import SettingSwitchButton, SettingComboBox, SettingSlider
-from ..widget.button import TransparentToolButton
 from ..widget.spinbox import SpinBox
+from ..widget.label import WarningLabel
 
-from util.common.enum import VideoContainer, ToastNotificationCategory
-from util.common.config import config, isWin11, APPConfig
+from util.common.enum import VideoContainer, ToastNotificationCategory, OriginalFileType, DanmakuSuffixMode
+from util.common.config import config, isWin11
+from util.common.runtime import runtime
 from util.thread.pool import GlobalThreadPoolTask
 from util.common.icon import ExtendedFluentIcon
 from util.common.io.directory import Directory
 from util.common.translator import Translator
 from util.common.signal_bus import signal_bus
 
-from pathlib import Path
 import logging
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,27 @@ class GuideSettingCardBase:
         self.contentLayout.addWidget(contentLabel, 0, Qt.AlignmentFlag.AlignLeft)
 
         vBoxLayout.addLayout(self.contentLayout)
+
+        self.warningLabel = None
+
+    def setWarningContent(self, text: str = ""):
+        """
+        在描述文字后面接一句警示色提示，text 为空时隐藏
+
+        接在同一行而不是另起一行：分组的高度是按单行算的，多出一行会把这一格
+        顶得比左右邻居都高，整张卡片看起来是错位的。
+
+        标签按需创建，绝大多数分组不会用到它；插在描述之后、超链接之前，
+        免得落到 showHyperLinkLabel() 追加的 stretch 右边被推到行尾
+        """
+        if self.warningLabel is None:
+            self.warningLabel = WarningLabel(parent = self.contentLayout.parentWidget())
+
+            self.contentLayout.insertSpacing(1, 8)
+            self.contentLayout.insertWidget(2, self.warningLabel, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.warningLabel.setText(text)
+        self.warningLabel.setVisible(bool(text))
 
 class GroupWidget(_GroupWidget, GuideSettingCardBase):
     def __init__(self, icon, title, content, widget, stretch = 0):
@@ -245,6 +266,18 @@ class DanmakuSettingCard(ExpandGroupSettingCard):
 
         self.custom_style_btn = PushButton(self.tr("Customize…"), self)
 
+        self.suffix_mode_choice = SettingComboBox(
+            config.danmaku_suffix_mode,
+            [self.tr("Default (Danmaku)"), self.tr("None"), self.tr("Custom")],
+            parent = self
+        )
+
+        self.custom_suffix_edit = LineEdit(self)
+        self.custom_suffix_edit.setFixedWidth(180)
+        self.custom_suffix_edit.setClearButtonEnabled(True)
+        self.custom_suffix_edit.setPlaceholderText(self.tr("e.g. dm"))
+        self.custom_suffix_edit.setText(config.get(config.custom_danmaku_suffix))
+
         self.embed_switch = SettingSwitchButton(config.embed_danmaku, parent = self)
         self.delete_after_embed_switch = SettingSwitchButton(config.delete_danmaku_after_embed, parent = self)
 
@@ -254,17 +287,47 @@ class DanmakuSettingCard(ExpandGroupSettingCard):
         self.addGroup("", self.tr("Download Danmaku"), "", self.download_switch)
         self.addGroup("", self.tr("Danmaku Format"), "", self.type_choice)
         self.addGroup("", self.tr("Danmaku Style"), self.tr("Only effective for ASS format danmaku"), self.custom_style_btn)
+        self.suffix_mode_group = self.addGroup(
+            "",
+            self.tr("Danmaku File Suffix"),
+            self.tr("Suffix added before the file extension; choose None to match the video filename"),
+            self.suffix_mode_choice
+        )
+        self.custom_suffix_group = self.addGroup(
+            "",
+            self.tr("Custom Suffix"),
+            self.tr("Custom text before the file extension, without leading dot"),
+            self.custom_suffix_edit
+        )
         self.embed_group = self.addGroup("", self.tr("Embed Danmaku"), self.tr("Embed danmaku into the video file as a subtitle track, only available when the format is ASS and the output container is MKV"), self.embed_switch)
         self.delete_after_embed_group = self.addGroup("", self.tr("Delete Danmaku After Embedding"), self.tr("Delete the original danmaku file after embedding it into the video file"), self.delete_after_embed_switch)
 
+        self.update_suffix_option_states()
         self.update_embed_option_states()
 
+        self.download_switch.checkedChanged.connect(self.update_suffix_option_states)
+        self.suffix_mode_choice.currentIndexChanged.connect(self.update_suffix_option_states)
+        self.custom_suffix_edit.editingFinished.connect(self.on_custom_suffix_changed)
+        self.custom_suffix_edit.clearButton.clicked.connect(self.on_custom_suffix_changed)
         self.download_switch.checkedChanged.connect(self.update_embed_option_states)
         self.type_choice.currentIndexChanged.connect(self.update_embed_option_states)
         self.embed_switch.checkedChanged.connect(self.update_embed_option_states)
 
         # 输出容器格式在另一张卡片上，借 ConfigItem 自带的信号做跨卡片联动
         config.video_container.valueChanged.connect(self.update_embed_option_states)
+
+    def on_custom_suffix_changed(self):
+        text = self.custom_suffix_edit.text()
+
+        if text != config.get(config.custom_danmaku_suffix):
+            config.set(config.custom_danmaku_suffix, text)
+
+    def update_suffix_option_states(self, *_):
+        download_enabled = self.download_switch.isChecked()
+        is_custom = self.suffix_mode_choice.currentData() == DanmakuSuffixMode.CUSTOM
+
+        self.suffix_mode_group.setEnabled(download_enabled)
+        self.custom_suffix_group.setEnabled(download_enabled and is_custom)
 
     def update_embed_option_states(self, *_):
         # 切换到 MP4 或非 ASS 格式时只置灰、不重置开关：容器格式是会被临时来回切换的选项，
@@ -428,7 +491,7 @@ class NumberSettingCard(ExpandGroupSettingCard):
         self.global_number_group = self.addGroup(
             "",
             self.tr("Global Sequential Starting Number"),
-            self.get_global_starting_number_content(config.global_starting_number),
+            self.get_global_starting_number_content(runtime.naming.global_starting_number),
             self.custom_global_starting_number_btn
         )
 
@@ -450,7 +513,7 @@ class NumberSettingCard(ExpandGroupSettingCard):
         self.global_number_group.setEnabled(type_index == 2)
 
     def set_current_global_starting_number(self, value: int):
-        config.global_starting_number = value
+        runtime.naming.global_starting_number = value
 
         self.global_number_group.setContent(self.get_global_starting_number_content(value))
 
@@ -462,7 +525,7 @@ class NumberSettingCard(ExpandGroupSettingCard):
 
         dialog = StartingNumberDialog(
             self.tr("Customize Global Sequential Starting Number"), 
-            config.global_starting_number, 
+            runtime.naming.global_starting_number, 
             self.parent_window
         )
 
@@ -470,7 +533,7 @@ class NumberSettingCard(ExpandGroupSettingCard):
             self.set_current_global_starting_number(dialog.starting_number)
 
     def _update_global_starting_number(self):
-        self.get_global_starting_number_content(config.global_starting_number)
+        self.get_global_starting_number_content(runtime.naming.global_starting_number)
 
 class CDNSettingCard(ExpandGroupSettingCard):
     def __init__(self, parent_window, parent = None):
@@ -479,23 +542,15 @@ class CDNSettingCard(ExpandGroupSettingCard):
         self.parent_window = parent_window
 
         self.prefer_server_provider_switch = SettingSwitchButton(config.prefer_cdn_server_provider, parent = self)
-        self.configure_area_btn = PushButton(self.tr("Configure…"), self)
         self.custom_provider_btn = PushButton(self.tr("Customize…"), self)
 
         self.viewLayout.setContentsMargins(0, 0, 0, 0)
         self.viewLayout.setSpacing(0)
 
-        self.addGroup("", self.tr("Prefer Service Provider CDN"), self.tr("Prefer CDN provided by cloud service providers to improve download stability"), self.prefer_server_provider_switch)
-        self.addGroup("", self.tr("Select Geographic Location"), self.tr("Select your actual location to automatically match a more suitable CDN server and improve download speed"), self.configure_area_btn)
+        # 原先这里还有一项"选择地区"：B 站签发的下载链接本身就按出口地区分配过节点，已取消，
+        # 见 DefaultValue.cdn_server_list
+        self.addGroup("", self.tr("Prefer Service Provider CDN"), self.tr("Try the nodes in the list below before the ones assigned by Bilibili. When off, the list is only used as a fallback"), self.prefer_server_provider_switch)
         self.addGroup("", self.tr("Customize Service Provider CDN"), self.tr("Customize the list and priority of service provider CDNs"), self.custom_provider_btn)
-
-        self.configure_area_btn.clicked.connect(self.show_select_area_dialog)
-
-    def show_select_area_dialog(self):
-        from ...dialog.setting.select_area import SelectAreaDialog
-
-        dialog = SelectAreaDialog(self.parent_window)
-        dialog.exec()
 
 class ProxySettingCard(ExpandGroupSettingCard):
     def __init__(self, parent = None):
@@ -526,6 +581,143 @@ class FFmpegSettingCard(ExpandGroupSettingCard):
         self.custom_group = self.addGroup("", self.tr("Custom FFmpeg Path"), "", self.custom_btn)
 
         self.custom_group.setEnabled(self.source_choice.currentIndex() == 2)
+
+class MediaOptionsCard(ExpandGroupSettingCard):
+    """
+    下载哪几路流、下完之后怎么处理。
+
+    同一个卡片有两个入口：下载选项对话框与设置界面。两者的差别只在何时写回 ——
+    对话框是一个事务，关掉就是取消，改动必须丢掉；设置界面没有「确定」按钮，
+    改一下就该生效。因此这里既不自己决定写回时机，也不直接绑定 ConfigItem，
+    只负责在改动时发 changed、并提供 save() 供调用方在自己认为合适的时机落盘：
+
+        # 设置界面
+        card.changed.connect(card.save)
+        # 下载选项对话框：accept() 时调用一次 card.save()
+
+    这些值存在 config 上而不是 runtime（3cfb1a4d 曾把它们归为运行时状态），
+    理由见 config.py 里 download_video_stream 那一段
+    """
+
+    # 任一开关或下拉框发生变化时发出，on_load() 装载期间不会发
+    changed = Signal()
+
+    def __init__(self, parent_window, parent = None):
+        super().__init__(ExtendedFluentIcon.OPTIONS, self.tr("Media Options"), self.tr("Configure download behavior for video and audio streams"), parent)
+
+        self.parent_window = parent_window
+
+        self.download_video_stream_switch = SwitchButton(parent = self, indicatorPos = IndicatorPosition.RIGHT)
+        self.download_audio_stream_switch = SwitchButton(parent = self, indicatorPos = IndicatorPosition.RIGHT)
+
+        self.merge_video_audio_switch = SwitchButton(parent = self, indicatorPos = IndicatorPosition.RIGHT)
+        self.keep_original_files_switch = SwitchButton(parent = self, indicatorPos = IndicatorPosition.RIGHT)
+
+        self.original_files_type_choice = ComboBox(parent = self)
+        self.original_files_type_choice.addItems([self.tr("Both"), self.tr("Video Only"), self.tr("Audio Only")])
+
+        self.addGroup("", self.tr("Download standalone video stream"), self.tr("Turn this off to download the audio track only"), self.download_video_stream_switch)
+        self.addGroup("", self.tr("Download standalone audio stream"), self.tr("Turning this off leaves the downloaded video silent"), self.download_audio_stream_switch)
+        self.merge_video_audio_group = self.addGroup("", self.tr("Merge video and audio"), self.tr("Turning this off saves video and audio as two separate files"), self.merge_video_audio_switch)
+        self.keep_original_files_group = self.addGroup("", self.tr("Keep original files"), self.tr("Keep the unmerged stream files in addition to the merged one"), self.keep_original_files_switch)
+        self.keep_original_files_type_group = self.addGroup("", self.tr("Original file type to keep"), self.tr("Choose which original file to keep"), self.original_files_type_choice)
+
+        self.showHyperLinkLabel(self.tr("About Media Options"))
+
+        self.connect_signals()
+
+        self.on_load()
+
+    def connect_signals(self):
+        self.download_video_stream_switch.checkedChanged.connect(self.on_change_download_stream_options)
+        self.download_audio_stream_switch.checkedChanged.connect(self.on_change_download_stream_options)
+        self.merge_video_audio_switch.checkedChanged.connect(self.on_change_merge_option)
+        self.keep_original_files_switch.checkedChanged.connect(self.on_change_keep_original_files_option)
+
+        self.hyper_label.clicked.connect(lambda: self.showGuideMessageBox(self.tr("Instructions"), Translator.MEDIA_OPTIONS_GUIDE()))
+
+        for switch in (self.download_video_stream_switch, self.download_audio_stream_switch,
+                       self.merge_video_audio_switch, self.keep_original_files_switch):
+            switch.checkedChanged.connect(self.changed)
+
+        self.original_files_type_choice.currentIndexChanged.connect(self.changed)
+
+    def on_load(self):
+        # 装载期间屏蔽信号：这些赋值会被下面几个 on_change_* 与 changed 收到，
+        # 而它们要表达的是「用户改了」，不是「界面刷新了」
+        widgets = [
+            self.download_video_stream_switch, self.download_audio_stream_switch,
+            self.merge_video_audio_switch, self.keep_original_files_switch,
+            self.original_files_type_choice
+        ]
+
+        for widget in widgets:
+            widget.blockSignals(True)
+
+        try:
+            self.download_video_stream_switch.setChecked(config.get(config.download_video_stream))
+            self.download_audio_stream_switch.setChecked(config.get(config.download_audio_stream))
+            self.merge_video_audio_switch.setChecked(config.get(config.merge_video_audio))
+            self.keep_original_files_switch.setChecked(config.get(config.keep_original_files))
+            self.original_files_type_choice.setCurrentIndex(config.get(config.keep_original_files_type).value)
+
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+
+        self.on_change_keep_original_files_option()
+
+    def save(self):
+        """把界面上的当前选择写回配置"""
+        config.set(config.download_video_stream, self.download_video_stream)
+        config.set(config.download_audio_stream, self.download_audio_stream)
+        config.set(config.merge_video_audio, self.merge_video_audio)
+        config.set(config.keep_original_files, self.keep_original_files)
+        config.set(config.keep_original_files_type, OriginalFileType(self.original_files_type_choice.currentIndex()))
+
+    def on_change_download_stream_options(self):
+        enable = self.download_video_stream_switch.isChecked() and self.download_audio_stream_switch.isChecked()
+
+        self.merge_video_audio_switch.setEnabled(enable)
+        self.merge_video_audio_switch.setChecked(enable)
+        self.merge_video_audio_group.setEnabled(enable)
+
+        keep_original_enable = enable and self.merge_video_audio_switch.isChecked()
+        self.keep_original_files_switch.setEnabled(keep_original_enable)
+        self.keep_original_files_group.setEnabled(keep_original_enable)
+
+        if not keep_original_enable:
+            self.keep_original_files_switch.setChecked(False)
+
+    def on_change_merge_option(self):
+        enable = self.merge_video_audio_switch.isChecked()
+
+        self.keep_original_files_switch.setEnabled(enable)
+        self.keep_original_files_group.setEnabled(enable)
+
+        if not enable:
+            self.keep_original_files_switch.setChecked(False)
+
+    def on_change_keep_original_files_option(self):
+        enable = self.keep_original_files_switch.isChecked()
+
+        self.keep_original_files_type_group.setEnabled(enable)
+
+    @property
+    def download_video_stream(self):
+        return self.download_video_stream_switch.isChecked()
+
+    @property
+    def download_audio_stream(self):
+        return self.download_audio_stream_switch.isChecked()
+
+    @property
+    def merge_video_audio(self):
+        return self.merge_video_audio_switch.isChecked()
+
+    @property
+    def keep_original_files(self):
+        return self.keep_original_files_switch.isChecked()
 
 class DownloadFormatCard(ExpandGroupSettingCard):
     def __init__(self, parent = None):
@@ -567,18 +759,25 @@ class WindowBehaviorSettingCard(ExpandGroupSettingCard):
 
 class DownloadHandlingSettingCard(ExpandGroupSettingCard):
     def __init__(self, parent_window, parent = None):
-        super().__init__(FluentIcon.DOWNLOAD, self.tr("Download Handling"), self.tr("Configure download prompts, notifications, and file conflict handling"), parent)
+        super().__init__(FluentIcon.DOWNLOAD, self.tr("Download Handling"), self.tr("Configure download prompts, notifications, automatic retries, and file conflict handling"), parent)
 
         self.parent_window = parent_window
 
         self.show_download_options_dialog_switch = SettingSwitchButton(config.show_download_options_dialog, parent = self)
+        self.show_download_without_login_dialog_switch = SettingSwitchButton(config.show_download_without_login_dialog, parent = self)
         self.show_notification_switch = SettingSwitchButton(config.show_notification, parent = self)
+        self.auto_retry_switch = SettingSwitchButton(config.auto_retry_enabled, parent = self)
+        self.auto_retry_count_slider = SettingSlider(config.auto_retry_max_count, self)
         self.duplicate_download_resolution_choice = SettingComboBox(config.duplicate_download_resolution, [self.tr("Continue"), self.tr("Skip"), self.tr("Always ask")], parent = self)
         self.file_conflict_resolution_choice = SettingComboBox(config.file_conflict_resolution, [self.tr("Auto-rename"), self.tr("Overwrite")], parent = self)
         self.prelocation_switch = SettingSwitchButton(config.preallocate_file_space, parent = self)
 
         self.addGroup("", self.tr("Show Download Options Dialog"), self.tr("Show a dialog before starting the download to customize settings for this task"), self.show_download_options_dialog_switch)
+        # 对话框里勾了"不再提示"之后，要靠这里重新打开
+        self.addGroup("", self.tr("Confirm Downloads When Not Logged In"), self.tr("Ask before downloading when not logged in, since video quality is limited to 480P"), self.show_download_without_login_dialog_switch)
         self.addGroup("", self.tr("Show Notifications"), self.tr("Show notifications when downloads complete"), self.show_notification_switch)
+        self.addGroup("", self.tr("Retry Failed Downloads Automatically"), self.tr("Re-queue a task after a network error, with an increasing delay between attempts"), self.auto_retry_switch)
+        self.addGroup("", self.tr("Maximum Retry Attempts"), self.tr("Give up and wait for manual action after this many consecutive failed retries (default: 5)"), self.auto_retry_count_slider)
         preallocate_group = self.addGroup("", self.tr("Preallocate File Space"), self.tr("Preallocate file space before downloading to improve performance"), self.prelocation_switch)
         duplicate_group = self.addGroup("", self.tr("Duplicate Download Resolution"), self.tr("Choose the action when a duplicate download is detected"), self.duplicate_download_resolution_choice)
 
@@ -591,17 +790,27 @@ class DownloadHandlingSettingCard(ExpandGroupSettingCard):
         duplicate_group.hyper_label.clicked.connect(lambda: duplicate_group.showGuideMessageBox(self.tr("Instructions"), Translator.DUPLICATE_DOWNLOAD_GUIDE()))
 
 class DownloadConcurrencySettingCard(ExpandGroupSettingCard):
-    def __init__(self, parent = None):
+    def __init__(self, parent_window, parent = None):
         super().__init__(ExtendedFluentIcon.FAST_DOWNLOAD, self.tr("Download Concurrency"), self.tr("Adjust per-task threads, concurrent downloads, and speed limits"), parent)
+
+        # 「并行合并数」带说明链接，弹窗以主窗口为父。必须赶在 addGroup 之前设置：
+        # addGroup 只在创建分组时把它抄给 GroupWidget，之后再设分组是拿不到的
+        self.parent_window = parent_window
 
         self.download_thread_slider = SettingSlider(config.download_thread, self)
         self.download_parallel_slider = SettingSlider(config.download_parallel, self)
+        self.merge_parallel_slider = SettingSlider(config.merge_parallel, self)
 
         self.download_speed_limit_btn = PushButton(self.tr("Configure…"), self)
 
         self.addGroup("", self.tr("Number of Threads"), self.tr("Adjust the number of threads used per task (default: 4)"), self.download_thread_slider)
         self.addGroup("", self.tr("Number of Parallel Downloads"), self.tr("Adjust the number of tasks downloaded simultaneously (default: 1)"), self.download_parallel_slider)
+        # 并行合并曾把机器拖到卡死（Issue #490），说明里必须直接写出推荐值与风险，不能只写默认值
+        merge_parallel_group = self.addGroup("", self.tr("Number of Parallel Merges"), self.tr("Number of FFmpeg merges run at the same time. Recommended: 1 — higher values may make the system unresponsive"), self.merge_parallel_slider)
         self.addGroup("", self.tr("Speed Limit Settings"), self.tr("Configure speed limit settings for downloads"), self.download_speed_limit_btn)
+
+        merge_parallel_group.showHyperLinkLabel(self.tr("About Parallel Merges"))
+        merge_parallel_group.hyper_label.clicked.connect(lambda: merge_parallel_group.showGuideMessageBox(self.tr("Instructions"), Translator.MERGE_PARALLEL_GUIDE()))
 
 class CheckUpdateSettingCard(ExpandGroupSettingCard):
     def __init__(self, parent = None):
@@ -655,13 +864,10 @@ class OtherAdvancedSettingCard(ExpandGroupSettingCard):
 
         if not file_path:
             return
-        
-        original_file = config.file
-        
-        config.load(file_path)
-        config.file = original_file  # 恢复原来的配置文件路径，避免误覆盖
-        
-        config.save()
+
+        # 登录凭据、访问令牌不随导入覆盖，见 APPConfig.import_from
+        if not config.import_from(file_path):
+            return
 
         config.appRestartSig.emit()
 
@@ -677,12 +883,10 @@ class OtherAdvancedSettingCard(ExpandGroupSettingCard):
 
         if not file_path:
             return
-        
-        temp_config = APPConfig()
-        temp_config.load(config.file)
-        temp_config.file = Path(file_path)
 
-        temp_config.save()
+        # 导出的文件不含登录凭据与访问令牌，见 APPConfig.export_to
+        if not config.export_to(file_path):
+            return
 
         logger.info("配置导出成功，路径：%s", file_path)
 
@@ -777,11 +981,11 @@ class MCPSettingCard(ExpandGroupSettingCard):
         if not config.get(config.mcp_enabled):
             text = self.tr("Disabled")
 
-        elif config.mcp_running:
+        elif runtime.mcp.running:
             text = self.tr("Listening on 127.0.0.1:{port}").format(port = config.get(config.mcp_port))
 
-        elif config.mcp_last_error:
-            text = self.tr("Failed to start: {error}").format(error = config.mcp_last_error)
+        elif runtime.mcp.last_error:
+            text = self.tr("Failed to start: {error}").format(error = runtime.mcp.last_error)
 
         else:
             text = self.tr("Not running")
@@ -832,10 +1036,10 @@ class MCPSettingCard(ExpandGroupSettingCard):
         signal_bus.toast.show.emit(ToastNotificationCategory.SUCCESS, "", self.tr("Access token regenerated"))
 
     def _copy_config(self, entry: dict):
-        import json
+        from util.common._json import dumps
 
         QApplication.clipboard().setText(
-            json.dumps({"mcpServers": {"bili23-downloader": entry}}, indent = 2)
+            dumps({"mcpServers": {"bili23-downloader": entry}}, indent = 2)
         )
 
         signal_bus.toast.show.emit(ToastNotificationCategory.SUCCESS, "", self.tr("Client configuration copied"))

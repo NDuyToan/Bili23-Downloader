@@ -3,12 +3,12 @@ from PySide6.QtCore import Qt
 from contextlib import contextmanager
 from threading import RLock
 from enum import IntFlag
-from typing import List
+from typing import ClassVar, List
 import uuid
 
 class EpisodeData:
     # 全局剧集数据表
-    table: dict[str, dict] = {}
+    table: ClassVar[dict[str, dict]] = {}
 
     # 解析界面与分P对话框可以同时存活，两边的解析各自跑在自己的线程里，都会往 table 写。
     # 键是 uuid，条目之间不会冲突，真正危险的是 clear_cache()：它会把另一边刚写进去的
@@ -266,7 +266,15 @@ class TreeItem(TreeItemBase):
         self.item_id = item_data.get("item_id", 0)
         self.section_id = item_data.get("section_id", 0)
 
+        # 稿件的分P总数，仅收藏夹条目可知，0 表示未知。
+        # 用于判断按 bvid 匹配到的下载记录是否已覆盖全部分P，不随任务入库
+        self.page_count = item_data.get("page_count", 0)
+
+        # 本次会话中已提交下载，列表上显示为灰色
         self.downloaded = False
+        # 解析时已存在于下载记录中（含仍在下载队列里的），列表上显示绿色对勾。
+        # 由解析线程在节点交给 GUI 之前填好，见 download_history.mark_download_history
+        self.in_download_history = False
 
     def set_attribute(self, flag: int):
         self.attribute |= flag

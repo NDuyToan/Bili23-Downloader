@@ -36,6 +36,11 @@ class FileInfo(InfoBase):
 
     relative_files: list[str] = field(default_factory = list)
 
+    # 附加内容（弹幕、字幕、封面、元数据）写出的文件，相对 download_path/folder 的路径
+    # 不能并进 relative_files：那份列表在合并完成后、取消任务时都会被当作临时文件逐个删除，
+    # 而附加文件恰好在合并之前生成。这里只用于在没有音视频产物时定位文件（Issue #507）
+    additional_files: list[str] = field(default_factory = list)
+
     # 待嵌入的字幕轨（含弹幕轨），由附加内容解析阶段登记，Merger 据此拼接 FFmpeg 命令
     # 每项为 {"file": 相对文件名, "title": 轨道标题, "language": 语言码, "kind": "danmaku" | "subtitle"}
     # 文件名中带有随界面语言变化的限定词和语言后缀，Merger 无法自行反推，因此必须在此登记
@@ -60,6 +65,7 @@ class EpisodeInfo(InfoBase):
 
     leaf_title: str = ""
     parent_title: str = ""
+    source_title: str = ""
     section_title: str = ""
     collection_title: str = ""
     series_title: str = ""
@@ -137,6 +143,10 @@ class DownloadInfo(InfoBase):
     info_label: str = ""
     status_label: str = ""
 
+    # 预计剩余秒数，0 表示无法估算。由下载器按平滑后的速度折算，
+    # 直接用瞬时速度算出来的值每秒都会大幅跳动，界面上反而没法读
+    eta: int = 0
+
 @dataclass
 class OptionsInfo(InfoBase):
     """
@@ -156,6 +166,8 @@ class OptionsInfo(InfoBase):
     video_container: str = None
 
     danmaku_type: str = None
+    danmaku_suffix_mode: str = None
+    custom_danmaku_suffix: str = None
     embed_danmaku: bool = None
     delete_danmaku_after_embed: bool = None
 
@@ -175,12 +187,35 @@ class OptionsInfo(InfoBase):
     keep_original_files_type: int = None
 
 @dataclass
+class NamingInfo(InfoBase):
+    """
+    命名规则快照
+
+    runtime.naming.target_rule_ids 是进程级全局，每次解析都会被重置，而下载
+    开始之后 _update_media_info() 还要拿画质信息再格式化一次文件名 —— 那时
+    读到的可能已经是别的任务选的规则了：任务 A 选了规则 X 进队列排队，用户
+    接着解析视频 B 并选了规则 Y，A 真正开始下载时文件名会按 Y 重算。
+    与 OptionsInfo 同理，在生成 TaskInfo 时就固化。
+
+    存的是**模板字符串本身**而不是 rule_id：用户完全可能在任务排队期间编辑
+    或删掉这条规则，只存 id 等于没固化。rule_id 仅作溯源信息保留。
+
+    全部默认为 None，表示这条记录没有固化过命名规则：旧版本创建的任务反序列化
+    后就是这个状态，读取时回落到按 type_id 查该类型的默认规则，行为与升级前
+    一致。**不要改成具体的默认值**。
+    """
+    rule_id: str = None
+    rule: str = None
+    type_id: int = None
+
+@dataclass
 class TaskInfo:
     Basic: BasicInfo = field(default_factory = BasicInfo)
     File: FileInfo = field(default_factory = FileInfo)
     Episode: EpisodeInfo = field(default_factory = EpisodeInfo)
     Download: DownloadInfo = field(default_factory = DownloadInfo)
     Options: OptionsInfo = field(default_factory = OptionsInfo)
+    Naming: NamingInfo = field(default_factory = NamingInfo)
 
     def to_dict(self):
         return asdict(self)
@@ -192,9 +227,12 @@ class TaskInfo:
         download_data = data.get("Download", {})
         # 旧版本的记录里没有 Options，取到空 dict，各项保持 None 即回落全局设置
         options_data = data.get("Options", {})
+        # Naming 同理：旧任务没有固化过命名规则，回落到按 type_id 查默认规则
+        naming_data = data.get("Naming", {})
 
         self.Basic.from_dict(basic_data)
         self.File.from_dict(file_data)
         self.Episode.from_dict(episode_data)
         self.Download.from_dict(download_data)
         self.Options.from_dict(options_data)
+        self.Naming.from_dict(naming_data)

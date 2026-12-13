@@ -43,6 +43,11 @@ class DanmakuType(Enum):
     ASS = "ass"
     JSON = "json"
 
+class DanmakuSuffixMode(Enum):
+    DEFAULT = "default"
+    NONE = "none"
+    CUSTOM = "custom"
+
 class SubtitleType(Enum):
     SRT = "srt"
     LRC = "lrc"
@@ -98,7 +103,6 @@ class ConventionType(IntEnum):
     INTERACTIVE_VIDEO = 14
     BANGUMI = 20
     CHEESE = 30
-    LESSON = 31
     FAVORITE = 40
     SPACE = 50
     HISTORY = 60
@@ -171,10 +175,6 @@ class AutoSelectMode(Enum):
     MANUAL = 0
     SELECT_ALL = 1
     CONDITIONAL = 2
-
-class Area(Enum):
-    CN = "cn"
-    OV = "ov"
 
 class DuplicateDownloadResolution(Enum):
     CONTINUE = 0
